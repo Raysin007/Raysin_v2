@@ -1,3 +1,4 @@
+import base64
 import datetime as dt
 import html
 import io
@@ -8,16 +9,12 @@ from pathlib import Path
 
 import requests
 from dateutil.relativedelta import relativedelta
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageOps
 
 # ---------------- EDIT THIS PART ----------------
 USER = "Raysin007"
 TITLE = "raysin007@github"
 BIRTHDAY = ""  # "2004-06-30" shows your age; blank shows your GitHub account age
-
-PHOTO_ZOOM = 1.0  # 1.5 or 2.0 zooms in on the face
-PHOTO_X = 0.5     # where to zoom: 0 = left, 1 = right
-PHOTO_Y = 0.5     # where to zoom: 0 = top, 1 = bottom
 
 # "auto" = read from GitHub, "" = row is hidden, None = spacer row
 INFO = [
@@ -45,10 +42,8 @@ CONTACT = [                    # everything here is public
 ]
 # ------------------------------------------------
 
-WIDTH, COLS = 60, 42           # info panel width, portrait width (in panel characters)
+WIDTH, COLS = 60, 46           # info panel width, picture width (in characters)
 CW, LH, PAD = 9, 20, 25        # pixels: character width, line height, padding
-ART_CW, ART_LH = 5, 9          # pixels: the portrait's smaller characters
-RAMP = " .`',:;!|/ijtcxzoahkbdm#N%M@"  # light to dense
 MARKUP = {"HTML", "CSS", "SCSS", "Sass", "Less", "TeX", "MDX"}
 BLANK = [("dots", ".")]
 DOT = [("dots", ". ")]
@@ -205,45 +200,38 @@ def info_lines(rows, autos):
     return lines
 
 
-def load_portrait(avatar_url):
+def load_photo(avatar_url):
     photo = next(Path(".").glob("photo.*"), None)
     source = photo or io.BytesIO(requests.get(avatar_url, timeout=60).content)
     return ImageOps.exif_transpose(Image.open(source)).convert("RGBA")
 
 
-def crop_photo(img, width, height):
-    """Cut the photo to the portrait's shape, using the PHOTO_ settings."""
-    w = min(img.width, img.height * width / height) / PHOTO_ZOOM
-    h = w * height / width
-    left = (img.width - w) * PHOTO_X
-    top = (img.height - h) * PHOTO_Y
-    box = (round(left), round(top), round(left + w), round(top + h))
-    return img.crop(box).resize((width, height), Image.Resampling.LANCZOS)
-
-
-def ascii_art(img, cols, rows, dark):
-    img = crop_photo(img, cols * ART_CW, rows * ART_LH)
-    backdrop = Image.new("RGBA", img.size, "black" if dark else "white")
+def svg_photo(img, box_w, box_h, shade):
+    """Place the picture in the card, with its black background see-through."""
+    backdrop = Image.new("RGBA", img.size, "black")
     grey = Image.alpha_composite(backdrop, img).convert("L")
-    grey = ImageOps.autocontrast(grey, cutoff=1)
-    grey = grey.filter(ImageFilter.UnsharpMask(radius=15, percent=70, threshold=0))
-    grey = grey.resize((cols, rows), Image.Resampling.LANCZOS)
-    grey = grey.filter(ImageFilter.UnsharpMask(radius=1, percent=80, threshold=0))
-    art = []
-    for y in range(rows):
-        line = ""
-        for x in range(cols):
-            level = grey.getpixel((x, y)) / 255
-            level = level if dark else 1 - level
-            level = 0 if level < 0.1 else level ** 0.85
-            line += RAMP[round(level * (len(RAMP) - 1))]
-        art.append(line)
-    return art
+    lit = grey.point(lambda v: 255 if v > 60 else 0).getbbox()
+    if lit:
+        grey = grey.crop(lit)
+    scale = min(box_w / grey.width, box_h / grey.height)
+    w, h = round(grey.width * scale), round(grey.height * scale)
+    grey = grey.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
+    alpha = grey.point(
+        lambda v: 0 if v < 30 else round(255 * (v / 255) ** 0.6) // 17 * 17
+    )
+    picture = Image.merge("LA", (Image.new("L", alpha.size, shade), alpha))
+    buffer = io.BytesIO()
+    picture.save(buffer, "PNG", optimize=True)
+    data = base64.b64encode(buffer.getvalue()).decode()
+    x = PAD + (box_w - w) // 2
+    y = PAD + (box_h - h) // 2
+    return (f'<image x="{x}" y="{y}" width="{w}" height="{h}" '
+            f'href="data:image/png;base64,{data}"/>')
 
 
-def svg_text(x, y, segs, cw=CW, group="panel"):
+def svg_text(x, y, segs):
     spans = "".join(f'<tspan class="{c}">{html.escape(t)}</tspan>' for c, t in segs)
-    return (f'<text class="{group}" x="{x}" y="{y}" textLength="{length(segs) * cw}" '
+    return (f'<text x="{x}" y="{y}" textLength="{length(segs) * CW}" '
             f'xml:space="preserve">{spans}</text>')
 
 
@@ -251,14 +239,8 @@ def draw(filename, theme, lines, img):
     rows = max(len(lines), 22)
     width = PAD * 3 + (COLS + WIDTH) * CW
     height = PAD * 2 + rows * LH
-    dark = filename.startswith("dark")
-    body = []
-    art = ascii_art(img, COLS * CW // ART_CW, rows * LH // ART_LH, dark)
-    for i, line in enumerate(art):
-        if line.strip():
-            x = PAD + (len(line) - len(line.lstrip())) * ART_CW
-            y = PAD + 8 + i * ART_LH
-            body.append(svg_text(x, y, [("text", line.strip())], ART_CW, "art"))
+    shade = 240 if filename.startswith("dark") else 30
+    body = [svg_photo(img, COLS * CW, rows * LH, shade)]
     for i, segs in enumerate(lines):
         if segs:
             body.append(svg_text(PAD * 2 + COLS * CW, PAD + 15 + i * LH, segs))
@@ -266,9 +248,8 @@ def draw(filename, theme, lines, img):
     Path(filename).write_text(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}">\n'
-        f"<style>text{{font-family:Consolas,Menlo,'DejaVu Sans Mono',monospace;"
-        f"white-space:pre}}.panel{{font-size:16px}}.art{{font-size:8.5px}}"
-        f"{colors}</style>\n"
+        f"<style>text{{font:16px Consolas,Menlo,'DejaVu Sans Mono',monospace;"
+        f"white-space:pre}}{colors}</style>\n"
         f'<rect width="100%" height="100%" rx="15" fill="{theme["bg"]}"/>\n'
         + "\n".join(body) + "\n</svg>\n",
         encoding="utf-8",
@@ -322,7 +303,7 @@ def main():
         DOT + field("Lines of Code", code_value, WIDTH - 2),
     ]
 
-    img = load_portrait(user["avatarUrl"])
+    img = load_photo(user["avatarUrl"])
     for filename, theme in THEMES.items():
         draw(filename, theme, lines, img)
 
