@@ -8,12 +8,16 @@ from pathlib import Path
 
 import requests
 from dateutil.relativedelta import relativedelta
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 # ---------------- EDIT THIS PART ----------------
 USER = "Raysin007"
 TITLE = "raysin007@github"
 BIRTHDAY = ""  # "2004-06-30" shows your age; blank shows your GitHub account age
+
+PHOTO_ZOOM = 1.0  # 1.5 or 2.0 zooms in on the face
+PHOTO_X = 0.5     # where to zoom: 0 = left, 1 = right
+PHOTO_Y = 0.5     # where to zoom: 0 = top, 1 = bottom
 
 # "auto" = read from GitHub, "" = row is hidden, None = spacer row
 INFO = [
@@ -41,9 +45,10 @@ CONTACT = [                    # everything here is public
 ]
 # ------------------------------------------------
 
-WIDTH, COLS = 60, 42           # characters: info panel, portrait
+WIDTH, COLS = 60, 42           # info panel width, portrait width (in panel characters)
 CW, LH, PAD = 9, 20, 25        # pixels: character width, line height, padding
-RAMP = " .`':,;!|ijkhgNM%@"    # light to dense
+ART_CW, ART_LH = 5, 9          # pixels: the portrait's smaller characters
+RAMP = " .`',:;!|/ijtcxzoahkbdm#N%M@"  # light to dense
 MARKUP = {"HTML", "CSS", "SCSS", "Sass", "Less", "TeX", "MDX"}
 BLANK = [("dots", ".")]
 DOT = [("dots", ". ")]
@@ -206,27 +211,39 @@ def load_portrait(avatar_url):
     return ImageOps.exif_transpose(Image.open(source)).convert("RGBA")
 
 
-def ascii_art(img, rows, dark):
+def crop_photo(img, width, height):
+    """Cut the photo to the portrait's shape, using the PHOTO_ settings."""
+    w = min(img.width, img.height * width / height) / PHOTO_ZOOM
+    h = w * height / width
+    left = (img.width - w) * PHOTO_X
+    top = (img.height - h) * PHOTO_Y
+    box = (round(left), round(top), round(left + w), round(top + h))
+    return img.crop(box).resize((width, height), Image.Resampling.LANCZOS)
+
+
+def ascii_art(img, cols, rows, dark):
+    img = crop_photo(img, cols * ART_CW, rows * ART_LH)
     backdrop = Image.new("RGBA", img.size, "black" if dark else "white")
     grey = Image.alpha_composite(backdrop, img).convert("L")
-    grey = ImageOps.fit(grey, (COLS * CW, rows * LH))
-    grey = grey.resize((COLS, rows), Image.Resampling.LANCZOS)
-    grey = ImageOps.autocontrast(grey, cutoff=2)
+    grey = ImageOps.autocontrast(grey, cutoff=1)
+    grey = grey.filter(ImageFilter.UnsharpMask(radius=15, percent=70, threshold=0))
+    grey = grey.resize((cols, rows), Image.Resampling.LANCZOS)
+    grey = grey.filter(ImageFilter.UnsharpMask(radius=1, percent=80, threshold=0))
     art = []
     for y in range(rows):
         line = ""
-        for x in range(COLS):
+        for x in range(cols):
             level = grey.getpixel((x, y)) / 255
             level = level if dark else 1 - level
+            level = 0 if level < 0.1 else level ** 0.85
             line += RAMP[round(level * (len(RAMP) - 1))]
         art.append(line)
     return art
 
 
-def svg_text(x, row, segs):
+def svg_text(x, y, segs, cw=CW, group="panel"):
     spans = "".join(f'<tspan class="{c}">{html.escape(t)}</tspan>' for c, t in segs)
-    y = PAD + 15 + row * LH
-    return (f'<text x="{x}" y="{y}" textLength="{length(segs) * CW}" '
+    return (f'<text class="{group}" x="{x}" y="{y}" textLength="{length(segs) * cw}" '
             f'xml:space="preserve">{spans}</text>')
 
 
@@ -234,20 +251,24 @@ def draw(filename, theme, lines, img):
     rows = max(len(lines), 22)
     width = PAD * 3 + (COLS + WIDTH) * CW
     height = PAD * 2 + rows * LH
+    dark = filename.startswith("dark")
     body = []
-    for i, line in enumerate(ascii_art(img, rows, filename.startswith("dark"))):
+    art = ascii_art(img, COLS * CW // ART_CW, rows * LH // ART_LH, dark)
+    for i, line in enumerate(art):
         if line.strip():
-            indent = len(line) - len(line.lstrip())
-            body.append(svg_text(PAD + indent * CW, i, [("text", line.strip())]))
+            x = PAD + (len(line) - len(line.lstrip())) * ART_CW
+            y = PAD + 8 + i * ART_LH
+            body.append(svg_text(x, y, [("text", line.strip())], ART_CW, "art"))
     for i, segs in enumerate(lines):
         if segs:
-            body.append(svg_text(PAD * 2 + COLS * CW, i, segs))
+            body.append(svg_text(PAD * 2 + COLS * CW, PAD + 15 + i * LH, segs))
     colors = "".join(f".{k}{{fill:{v}}}" for k, v in theme.items() if k != "bg")
     Path(filename).write_text(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}">\n'
-        f"<style>text{{font:16px Consolas,Menlo,'DejaVu Sans Mono',monospace;"
-        f"white-space:pre}}{colors}</style>\n"
+        f"<style>text{{font-family:Consolas,Menlo,'DejaVu Sans Mono',monospace;"
+        f"white-space:pre}}.panel{{font-size:16px}}.art{{font-size:8.5px}}"
+        f"{colors}</style>\n"
         f'<rect width="100%" height="100%" rx="15" fill="{theme["bg"]}"/>\n'
         + "\n".join(body) + "\n</svg>\n",
         encoding="utf-8",
